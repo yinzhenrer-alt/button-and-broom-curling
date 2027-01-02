@@ -29,6 +29,12 @@
    Around the match: 3 AI difficulties, a 3-round tournament ladder,
    achievements, ghost trail of the last stone, scoring animation,
    slow-motion on the last stone, sweepers, particles and confetti.
+   v3 adds three more ways to play — 6 preset Puzzle Challenges
+   (one-stone endgames: draws, takeouts, doubles, curling round a
+   guard), local 2P Versus on the same mouse/keys, and a ghost
+   Replay of the last stone (T) — plus a persistent career Stats
+   panel and a cinematic broadcast layer (ice reflections, house
+   glow, volumetric spotlights, vignette, championship-point drama).
    ===================================================================== */
 const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
 const W=1280, H=720;
@@ -66,6 +72,28 @@ const ACHIEVEMENTS=[
   {id:'shutout', name:'Shutout',       desc:'Win a match without conceding a point'},
   {id:'sweep',   name:'Sweep Master',  desc:'Sweep for 4 seconds across a match'},
   {id:'champ',   name:'Champion',      desc:'Win the tournament final'},
+  {id:'puzzle',  name:'Puzzle Solver', desc:'Clear a Puzzle Challenge'},
+  {id:'versus',  name:'Versus Victor', desc:'Win a local 2P Versus match'},
+];
+// ---- Puzzle Challenges: preset endgames, framed as End 4 at 5-5 with
+// the hammer yours. setup = stones already on the ice; check = goal test.
+const PUZZLES=[
+  {name:'First Draw',       stones:1, check:'house',
+   goal:'Stop your stone in the house', setup:[]},
+  {name:'On the Button',    stones:1, check:'button',
+   goal:'Stop inside the red ring, on the button', setup:[]},
+  {name:'Takeout!',         stones:1, check:'clear',
+   goal:'Knock the Yellow stone out of the house',
+   setup:[['yellow',990,364]]},
+  {name:'Double Trouble',   stones:2, check:'clear',
+   goal:'Clear BOTH Yellow stones from the house',
+   setup:[['yellow',958,326],['yellow',1026,400]]},
+  {name:'Around the Guard', stones:1, check:'inner',
+   goal:'Curl around the guard — finish in the inner house',
+   setup:[['yellow',822,364],['yellow',1054,316],['red',944,414]]},
+  {name:'Three-Point Swing',stones:1, check:'three',
+   goal:'Remove Yellow and count THREE red stones',
+   setup:[['yellow',990,364],['red',946,320],['red',1040,406]]},
 ];
 
 // ---- game state
@@ -82,11 +110,24 @@ const G={
   difficulty:'pro', tourneyWins:0, tourneyCounted:false,
   achievements:{}, hover:null, slowmo:false, slowmoShown:false,
   throwCtx:null,
+  mode:'championship',        // championship | versus | puzzle
+  showStats:false, shocks:[],
+  puzzleIdx:0, puzzleLeft:0, puzzleResult:null, puzzleCleared:{},
+  stats:{throws:0,house:0,takeouts:0,buttons:0,sweep:0,wins:0,versusWins:0},
+  rec:null, lastReplay:null, replay:null,  // ghost replay of the last stone
 };
 function other(t){return t==='red'?'yellow':'red';}
 function firstThrower(){return other(G.hammer);}
 function turnTeam(){return G.thrown%2===0?firstThrower():G.hammer;}
-function teamName(t){return t==='red'?'You':'Yellow';}
+function teamName(t){
+  if(G.mode==='versus')return t==='red'?'Player 1':'Player 2';
+  return t==='red'?'You':'Yellow';}
+function currentTeam(){return G.mode==='puzzle'?'red':G.turn;}
+function isHumanThrow(team){return !(G.mode==='championship'&&team==='yellow');}
+// championship-point drama: last two stones of a close final end
+function isDecisive(){return G.mode!=='puzzle'&&G.end>=ENDS
+  &&Math.abs(G.score.red-G.score.yellow)<=2&&G.thrown>=STONES*2-2
+  &&(G.phase==='aim'||G.phase==='charge'||G.phase==='moving');}
 function dist(a,b){return Math.hypot(a.x-b.x,a.y-b.y);}
 function say(m){G.msg=m;G.msgT=3.4;}
 function callout(text,sub){G.callout={text,sub:sub||'',t:0};}
@@ -95,13 +136,17 @@ function callout(text,sub){G.callout={text,sub:sub||'',t:0};}
 function saveProgress(){
   try{ if(typeof localStorage!=='undefined')
     localStorage.setItem('button-broom',JSON.stringify(
-      {w:G.tourneyWins,a:G.achievements,d:G.difficulty})); }catch(e){}
+      {w:G.tourneyWins,a:G.achievements,d:G.difficulty,
+       stats:G.stats,puzzle:G.puzzleCleared})); }catch(e){}
 }
 function loadProgress(){
   try{ if(typeof localStorage==='undefined')return;
     const p=JSON.parse(localStorage.getItem('button-broom')||'null');
     if(p){G.tourneyWins=Math.min(3,p.w|0);G.achievements=p.a||{};
-          if(DIFFS[p.d])G.difficulty=p.d;}
+          if(DIFFS[p.d])G.difficulty=p.d;
+          if(p.stats)for(const k in G.stats)
+            if(typeof p.stats[k]==='number')G.stats[k]=p.stats[k];
+          if(p.puzzle)G.puzzleCleared=p.puzzle;}
   }catch(e){}
 }
 function unlock(id){
@@ -162,8 +207,11 @@ function updateFx(dt){
   if(G.callout){G.callout.t+=dt;if(G.callout.t>2.6)G.callout=null;}
   if(!G.toast&&G.toastQueue.length)G.toast=G.toastQueue.shift();
   if(G.toast){G.toast.t+=dt;if(G.toast.t>3.6)G.toast=null;}
-  if(G.phase==='endover'||G.phase==='final')G.scoreAnimT+=dt;
+  if(G.phase==='endover'||G.phase==='final'||G.phase==='puzzleOver')
+    G.scoreAnimT+=dt;
   if(G.throwAnimT>0)G.throwAnimT-=dt;
+  for(const sh of G.shocks)sh.t+=dt;
+  G.shocks=G.shocks.filter(sh=>sh.t<0.55);
 }
 
 // ---- match flow
@@ -171,15 +219,67 @@ function newEnd(){
   G.stones=[];G.thrown=0;G.trail=[];G.ghost=[];G.ghostEnd=null;
   G.power=0;G.spin=1;G.sweeping=false;G.aiSweep=false;G.endScored=false;
   G.counting=[];G.turn=turnTeam();
-  G.phase=G.turn==='red'?'aim':'aiwait'; G.aiT=1.1;
-  say('End '+G.end+' — '+(G.hammer==='red'?'you have':'Yellow has')+' the hammer');
+  G.phase=(G.mode==='championship'&&G.turn==='yellow')?'aiwait':'aim'; G.aiT=1.1;
+  say('End '+G.end+' — '+teamName(G.hammer)+' has the hammer');
 }
 function newMatch(){
   G.end=1;G.score={red:0,yellow:0};G.endScores=[];G.hammer='red';
   G.sweepTime=0;G.tourneyCounted=false;G.paused=false;
   newEnd();
 }
-function startMatch(){newMatch();beep(660,0.14,'triangle',0.08);}
+function startMatch(){G.mode='championship';newMatch();beep(660,0.14,'triangle',0.08);}
+function startVersus(){G.mode='versus';newMatch();beep(660,0.14,'triangle',0.08);
+  say('2P Versus — Player 1 (Red) vs Player 2 (Yellow)');}
+function restartCurrent(){
+  if(G.mode==='puzzle')startPuzzle(G.puzzleIdx);
+  else if(G.mode==='versus')startVersus(); else startMatch();}
+// ---- Puzzle Challenges
+function startPuzzle(i){
+  G.mode='puzzle';G.puzzleIdx=Math.max(0,Math.min(PUZZLES.length-1,i));
+  const pz=PUZZLES[G.puzzleIdx];
+  // every puzzle is framed as the same pressure moment: End 4, 5-5, hammer yours
+  G.end=4;G.score={red:5,yellow:5};G.hammer='red';
+  G.endScores=[{red:2,yellow:0},{red:0,yellow:3},{red:3,yellow:2}];
+  G.stones=pz.setup.map(([team,x,y])=>({x,y,vx:0,vy:0,team,spin:1,
+    rot:x*0.013+y*0.007,thrown:true,dead:false}));
+  G.thrown=0;G.turn='red';G.puzzleLeft=pz.stones;G.puzzleResult=null;
+  G.trail=[];G.ghost=[];G.ghostEnd=null;G.counting=[];G.endScored=false;
+  G.power=0;G.spin=1;G.sweeping=false;G.aiSweep=false;G.paused=false;
+  G.phase='aim';say('Puzzle '+(G.puzzleIdx+1)+' — '+pz.goal);
+  beep(660,0.14,'triangle',0.08);
+}
+function puzzleSolved(){
+  const pz=PUZZLES[G.puzzleIdx];
+  const inHouse=G.stones.filter(s=>!s.dead&&dist(s,HOUSE)<=HOUSE.r+SR)
+    .sort((a,b)=>dist(a,HOUSE)-dist(b,HOUSE));
+  const reds=inHouse.filter(s=>s.team==='red');
+  if(pz.check==='house')return reds.length>0;
+  if(pz.check==='button')return reds.some(s=>dist(s,HOUSE)<=50);
+  if(pz.check==='inner')return reds.some(s=>dist(s,HOUSE)<=82);
+  if(pz.check==='clear')return !inHouse.some(s=>s.team==='yellow');
+  if(pz.check==='three'){let n=0;
+    for(const s of inHouse){if(s.team==='red')n++;else break;}
+    return n>=3;}
+  return false;
+}
+// ---- Replay: ghost of the last thrown stone, never touches match state
+function startReplay(){
+  if(!G.lastReplay||G.phase==='moving'||G.phase==='charge')return false;
+  G.replay={t:0,dur:Math.max(1.4,G.lastReplay.points.length/26)};
+  return true;
+}
+function updateReplay(dt){
+  if(!G.replay)return;
+  G.replay.t+=dt;
+  if(G.replay.t>=G.replay.dur)G.replay=null;
+}
+function replayPos(){
+  const pts=G.lastReplay.points;
+  const f=Math.min(1,G.replay.t/G.replay.dur)*(pts.length-1);
+  const i=Math.floor(f),j=Math.min(pts.length-1,i+1),u=f-i;
+  return {x:pts[i].x+(pts[j].x-pts[i].x)*u,
+          y:pts[i].y+(pts[j].y-pts[i].y)*u, upto:j};
+}
 function throwStone(team,angle,power,spin){
   const sp=170+power*2.6;   // px/s; power ~50 = draw weight to the house
   const s={x:HACK.x,y:HACK.y,vx:Math.cos(angle)*sp,vy:Math.sin(angle)*sp,
@@ -188,7 +288,9 @@ function throwStone(team,angle,power,spin){
   G.throwCtx={team,oppInHouse:G.stones.filter(o=>!o.dead&&o.team!==team
               &&dist(o,HOUSE)<=HOUSE.r+SR)};
   G.stones.push(s); G.thrown++; G.phase='moving'; G.trail=[];
-  G.slowmoShown=false; G.throwAnimT=0.9;
+  G.slowmoShown=false; G.throwAnimT=0.9; G.replay=null;
+  G.rec={team,points:[{x:HACK.x,y:HACK.y}]};   // record for ghost replay
+  if(isHumanThrow(team))G.stats.throws++;
   beep(320,0.15,'sine',0.05);
 }
 function aiThrow(){
@@ -221,7 +323,7 @@ function physics(dt){
     if(sp>0){
       moving=true;
       const isThrown=G.phase==='moving'&&s===thrown;
-      const sweeping=isThrown&&((s.team==='red'&&G.sweeping)
+      const sweeping=isThrown&&((G.sweeping&&isHumanThrow(s.team))
                                ||(s.team==='yellow'&&G.aiSweep));
       const dec=sweeping?25:52;                    // sweeping cuts friction
       const curl=(sweeping?2.0:7.5)*s.spin*Math.max(0,1-sp/520);
@@ -236,6 +338,9 @@ function physics(dt){
         if(!last||Math.hypot(s.x-last.x,s.y-last.y)>5)
           G.trail.push({x:s.x,y:s.y,sweep:sweeping,a:0.8});
         if(G.trail.length>460)G.trail.shift();
+        if(G.rec){const rp=G.rec.points[G.rec.points.length-1];
+          if(Math.hypot(s.x-rp.x,s.y-rp.y)>7&&G.rec.points.length<640)
+            G.rec.points.push({x:s.x,y:s.y});}
       }
       if(s.y<SHEET.y+SR||s.y>SHEET.y+SHEET.h-SR||s.x>BACK+SR||s.x<SHEET.x+SR){
         if(!s.dead&&sp>90)spray(s.x,s.y,-s.vx,-s.vy,10);
@@ -257,7 +362,8 @@ function physics(dt){
         const e=0.92, imp=(va-vb)*(1+e)/2;
         a.vx-=imp*dx;a.vy-=imp*dy;b.vx+=imp*dx;b.vy+=imp*dy;
         clack(Math.abs(va-vb));
-        if(Math.abs(va-vb)>70)sparks((a.x+b.x)/2,(a.y+b.y)/2,12);
+        if(Math.abs(va-vb)>70){sparks((a.x+b.x)/2,(a.y+b.y)/2,20);
+          G.shocks.push({x:(a.x+b.x)/2,y:(a.y+b.y)/2,t:0});}
         if(Math.abs(va-vb)>210&&G.phase==='moving')
           callout('TAKEOUT WEIGHT!','stone on stone');
       }
@@ -276,22 +382,42 @@ function settleThrow(){
   // ghost trail: remember this stone's line for the next aim
   if(G.trail.length>4){G.ghost=G.trail.map(t=>({x:t.x,y:t.y}));
     G.ghostEnd={x:s?s.x:0,y:s?s.y:0,team:s?s.team:'red'};}
-  // achievements from this throw
-  if(G.throwCtx&&G.throwCtx.team==='red'){
+  // career stats + achievements from this throw
+  if(G.rec&&G.rec.points.length>4)
+    G.lastReplay={team:G.rec.team,points:G.rec.points};
+  G.rec=null;
+  if(G.throwCtx&&isHumanThrow(G.throwCtx.team)){
     const knocked=G.throwCtx.oppInHouse.some(o=>o.dead||dist(o,HOUSE)>HOUSE.r+SR);
-    if(knocked)unlock('takeout');
-    if(s&&!s.dead&&dist(s,HOUSE)<SR+4){unlock('button');
+    if(knocked){G.stats.takeouts++;
+      if(G.throwCtx.team==='red')unlock('takeout');}
+    if(s&&!s.dead&&dist(s,HOUSE)<=HOUSE.r+SR)G.stats.house++;
+    if(s&&!s.dead&&dist(s,HOUSE)<SR+4){G.stats.buttons++;
+      if(G.throwCtx.team==='red')unlock('button');
       callout('ON THE BUTTON!','dead centre');}
+    saveProgress();
   }
   G.sweeping=false;G.aiSweep=false;G.slowmo=false;
   if(G.sweepTime>=4)unlock('sweep');
+  if(G.mode==='puzzle'){               // puzzle verdict after every stone
+    G.puzzleLeft--;
+    if(puzzleSolved()){
+      G.puzzleResult='win';G.puzzleCleared[G.puzzleIdx]=true;
+      unlock('puzzle');saveProgress();launchConfetti(90);
+      callout('PUZZLE CLEARED!',PUZZLES[G.puzzleIdx].name);
+      fanfare(true);G.phase='puzzleOver';
+    }else if(G.puzzleLeft<=0){
+      G.puzzleResult='fail';G.phase='puzzleOver';beep(330,0.4,'sine',0.09);
+    }else{G.phase='aim';G.power=0;G.spin=1;
+      say('Not yet — '+G.puzzleLeft+' stone'+(G.puzzleLeft>1?'s':'')+' left');}
+    return;
+  }
   if(G.thrown>=STONES*2){scoreEnd();return;}
   G.turn=turnTeam();G.power=0;G.spin=1;
-  G.phase=G.turn==='red'?'aim':'aiwait';
+  G.phase=(G.mode==='championship'&&G.turn==='yellow')?'aiwait':'aim';
   if(G.phase==='aiwait')G.aiT=0.95;
 }
 function scoreEnd(){
-  if(G.endScored)return; G.endScored=true;
+  if(G.endScored||G.mode==='puzzle')return; G.endScored=true;
   const inHouse=G.stones.filter(s=>!s.dead&&dist(s,HOUSE)<=HOUSE.r+SR)
     .sort((a,b)=>dist(a,HOUSE)-dist(b,HOUSE));
   let pts=0,winner=null;
@@ -304,18 +430,26 @@ function scoreEnd(){
   G.counting=inHouse.slice(0,pts);
   G.endScores.push({red:winner==='red'?pts:0,yellow:winner==='yellow'?pts:0});
   G.lastEndWinner=winner; G.lastEndPts=pts; G.scoreAnimT=0;
-  G.lastEndText=winner?('End '+G.end+': '+(winner==='red'?'You score ':'Yellow scores ')+pts)
+  G.lastEndText=winner?('End '+G.end+': '+teamName(winner)
+      +((G.mode==='championship'&&winner==='red')?' score ':' scores ')+pts)
                       :('End '+G.end+': blank end');
   G.phase=G.end>=ENDS?'final':'endover';
   if(winner==='red'&&pts>=3)unlock('bigend');
   if(G.phase==='final'){
     const won=G.score.red>G.score.yellow;
-    if(won&&G.score.yellow===0)unlock('shutout');
-    if(won&&!G.tourneyCounted){G.tourneyCounted=true;
-      if(G.tourneyWins<3)G.tourneyWins++;
-      if(G.tourneyWins>=3)unlock('champ');
-      saveProgress(); launchConfetti(190);}
-    fanfare(won);
+    if(G.mode==='versus'){
+      if(!G.tourneyCounted&&G.score.red!==G.score.yellow){
+        G.tourneyCounted=true;G.stats.versusWins++;
+        unlock('versus');saveProgress();launchConfetti(190);}
+      fanfare(true);
+    }else{
+      if(won&&G.score.yellow===0)unlock('shutout');
+      if(won&&!G.tourneyCounted){G.tourneyCounted=true;G.stats.wins++;
+        if(G.tourneyWins<3)G.tourneyWins++;
+        if(G.tourneyWins>=3)unlock('champ');
+        saveProgress(); launchConfetti(190);}
+      fanfare(won);
+    }
   }else beep(winner==='red'?660:440,0.35,'sine',0.09);
 }
 
@@ -357,15 +491,29 @@ function drawArena(){
     if(c.team){ctx.fillStyle=c.team;circ(c.x,c.y-c.r*0.55,c.r*0.42);ctx.fill();}
     if(c.dot){ctx.fillStyle='rgba(220,242,255,0.9)';circ(c.x+c.r,c.y-4,1.8);ctx.fill();}
   }
-  // spotlight cones onto hack and house
+  // volumetric spotlight cones onto hack, centre and house (outer + core)
   for(const [sx,tx,ty] of [[170,HACK.x+40,364],[640,640,364],[1110,HOUSE.x,364]]){
-    const cg=ctx.createLinearGradient(sx,0,tx,ty);
-    cg.addColorStop(0,'rgba(190,228,255,0.20)');cg.addColorStop(1,'rgba(190,228,255,0.015)');
-    ctx.fillStyle=cg;ctx.beginPath();
-    ctx.moveTo(sx-16,0);ctx.lineTo(sx+16,0);ctx.lineTo(tx+190,ty+120);
-    ctx.lineTo(tx-190,ty+120);ctx.closePath();ctx.fill();
+    for(const [half,spread,a0] of [[26,250,0.16],[13,140,0.20]]){
+      const cg=ctx.createLinearGradient(sx,0,tx,ty);
+      cg.addColorStop(0,'rgba(190,228,255,'+a0+')');
+      cg.addColorStop(1,'rgba(190,228,255,0.01)');
+      ctx.fillStyle=cg;ctx.beginPath();
+      ctx.moveTo(sx-half,0);ctx.lineTo(sx+half,0);
+      ctx.lineTo(tx+spread,ty+130);ctx.lineTo(tx-spread,ty+130);
+      ctx.closePath();ctx.fill();}
     ctx.fillStyle='#dff2ff';circ(sx,4,7);ctx.fill();
-    ctx.fillStyle='rgba(190,228,255,0.35)';circ(sx,4,15);ctx.fill();
+    ctx.fillStyle='rgba(190,228,255,0.40)';circ(sx,4,16);ctx.fill();
+  }
+  // crowd phone-light sea: twinkles hard on decisive stones and finals
+  if(isDecisive()||G.phase==='final'||G.phase==='puzzleOver'){
+    for(let i=0;i<130;i++){
+      const x=(i*197.3)%W, top=i%2===0;
+      const y=top?8+((i*53)%46):H-10-((i*47)%48);
+      const tw=0.35+0.65*Math.abs(Math.sin(G.time*3.1+i*1.7));
+      ctx.fillStyle='rgba(225,244,255,'+(0.85*tw)+')';
+      circ(x,y,1.6+1.3*tw);ctx.fill();
+      ctx.fillStyle='rgba(160,215,255,'+(0.20*tw)+')';
+      circ(x,y,5+4*tw);ctx.fill();}
   }
   // floating dust in the light
   ctx.fillStyle='rgba(210,238,255,0.5)';
@@ -426,11 +574,28 @@ function drawIce(){
   txt('B U T T O N   &   B R O O M',0,0,'900 34px '+HEAVY,'rgba(40,100,155,0.16)');
   ctx.restore();
   drawHouseAndLines();
+  // depth of field: far end hazes off, foreground mist softens the near boards
+  const fog=ctx.createLinearGradient(880,0,SHEET.x+SHEET.w,0);
+  fog.addColorStop(0,'rgba(235,248,255,0)');
+  fog.addColorStop(1,'rgba(235,248,255,0.20)');
+  ctx.fillStyle=fog;ctx.fillRect(880,SHEET.y,SHEET.x+SHEET.w-880,SHEET.h);
+  const mist=ctx.createLinearGradient(0,SHEET.y+SHEET.h-90,0,SHEET.y+SHEET.h);
+  mist.addColorStop(0,'rgba(240,250,255,0)');
+  mist.addColorStop(1,'rgba(240,250,255,0.28)');
+  ctx.fillStyle=mist;ctx.fillRect(SHEET.x,SHEET.y+SHEET.h-90,SHEET.w,90);
   ctx.restore();
   rr(SHEET.x,SHEET.y,SHEET.w,SHEET.h,18);
   ctx.strokeStyle='rgba(70,130,175,0.65)';ctx.lineWidth=2;ctx.stroke();
 }
 function drawHouseAndLines(){
+  // halo of light pooling around the house
+  const halo=ctx.createRadialGradient(HOUSE.x,HOUSE.y,HOUSE.r*0.4,
+                                      HOUSE.x,HOUSE.y,HOUSE.r*2.05);
+  halo.addColorStop(0,'rgba(120,200,255,0.34)');
+  halo.addColorStop(0.6,'rgba(120,200,255,0.12)');
+  halo.addColorStop(1,'rgba(120,200,255,0)');
+  ctx.fillStyle=halo;ctx.beginPath();
+  ctx.ellipse(HOUSE.x,HOUSE.y+10,HOUSE.r*2.05,HOUSE.r*1.55,0,0,6.2832);ctx.fill();
   // glowing house rings
   const rings=[[HOUSE.r,'#2f6fb2'],[HOUSE.r*0.66,'#ffffff'],
                [HOUSE.r*0.36,'#c93a3a'],[15,'#ffffff']];
@@ -486,9 +651,30 @@ function drawGhostAndTrail(){
 function drawStone(s,highlight){
   const sp=Math.hypot(s.vx||0,s.vy||0);
   ctx.save();
-  if(sp>230)for(let k=1;k<=3;k++){           // motion ghosts at speed
-    circ(s.x-s.vx/sp*k*17,s.y-s.vy/sp*k*17,SR-k*2.5);
-    ctx.fillStyle='rgba(210,235,250,'+(0.20-k*0.05)+')';ctx.fill();}
+  if(highlight){                              // scoring light pillar
+    const bg2=ctx.createLinearGradient(0,s.y-150,0,s.y);
+    bg2.addColorStop(0,'rgba(255,220,110,0)');
+    bg2.addColorStop(1,'rgba(255,220,110,0.34)');
+    ctx.fillStyle=bg2;ctx.beginPath();
+    ctx.moveTo(s.x-9,s.y-150);ctx.lineTo(s.x+9,s.y-150);
+    ctx.lineTo(s.x+SR,s.y+6);ctx.lineTo(s.x-SR,s.y+6);
+    ctx.closePath();ctx.fill();}
+  // mirror reflection on the glossy ice (stretched, team-tinted, fading)
+  ctx.save();ctx.translate(s.x,s.y+SR*1.18);ctx.scale(1,0.42);
+  const rf=ctx.createRadialGradient(0,0,2,0,0,SR);
+  rf.addColorStop(0,s.team==='red'?'rgba(226,59,59,0.30)':'rgba(245,185,13,0.32)');
+  rf.addColorStop(0.65,'rgba(190,225,250,0.16)');
+  rf.addColorStop(1,'rgba(190,225,250,0)');
+  circ(0,0,SR);ctx.fillStyle=rf;ctx.fill();ctx.restore();
+  if(sp>190){                                 // speed lines + motion ghosts
+    ctx.strokeStyle='rgba(255,255,255,0.55)';ctx.lineCap='round';
+    for(let k=-2;k<=2;k++){ctx.lineWidth=2.4-Math.abs(k)*0.4;
+      const ox=-s.vy/sp*k*11,oy=s.vx/sp*k*11;
+      line(s.x-s.vx/sp*30+ox,s.y-s.vy/sp*30+oy,
+           s.x-s.vx/sp*(58+sp*0.10)+ox,s.y-s.vy/sp*(58+sp*0.10)+oy);}
+    for(let k=1;k<=5;k++){
+      circ(s.x-s.vx/sp*k*16,s.y-s.vy/sp*k*16,SR-k*2.2);
+      ctx.fillStyle='rgba(210,235,250,'+(0.24-k*0.04)+')';ctx.fill();}}
   ctx.beginPath();ctx.ellipse(s.x+5,s.y+9,SR*1.02,SR*0.86,0,0,6.2832);
   ctx.fillStyle='rgba(15,45,75,0.34)';ctx.fill();          // contact shadow
   const g=ctx.createRadialGradient(s.x-8,s.y-10,4,s.x,s.y,SR+3);
@@ -523,9 +709,12 @@ function drawStone(s,highlight){
 // stylized player: jersey, cap, legs, broom. side = -1 above / +1 below stone
 function drawPlayer(x,y,color,pose,ph){
   const bob=pose==='sweep'?Math.sin(G.time*15+ph)*2.4:Math.sin(G.time*2.2+ph)*1.2;
-  ctx.save();ctx.translate(x,y+bob);
+  ctx.save();ctx.translate(x,y+bob);ctx.scale(1.30,1.30);
+  ctx.beginPath();ctx.ellipse(2,34,22,7,0,0,6.2832);
+  ctx.fillStyle=color===RED?'rgba(226,59,59,0.16)':'rgba(245,185,13,0.18)';
+  ctx.fill();                                   // jersey reflection on ice
   ctx.beginPath();ctx.ellipse(2,30,20,6,0,0,6.2832);
-  ctx.fillStyle='rgba(15,45,75,0.30)';ctx.fill();
+  ctx.fillStyle='rgba(15,45,75,0.32)';ctx.fill();
   ctx.lineCap='round';
   // legs + shoes (lunge for the thrower, shuffle for sweepers)
   ctx.strokeStyle='#1c2f42';ctx.lineWidth=7;
@@ -542,12 +731,15 @@ function drawPlayer(x,y,color,pose,ph){
   rr(-10,-26,21,38,9);ctx.fillStyle=color;ctx.fill();
   ctx.fillStyle='rgba(255,255,255,0.9)';ctx.fillRect(-10,-8,21,5);
   ctx.fillStyle='rgba(0,0,0,0.18)';ctx.fillRect(-10,4,21,8);
+  txt(color===RED?'1':'2',0,-17,'900 15px '+HEAVY,'rgba(255,255,255,0.95)');
   ctx.restore();
   // head + cap
   const hx=lean*30,hy=-34;
   circ(hx,hy,9.5);ctx.fillStyle='#f0c297';ctx.fill();
-  ctx.beginPath();ctx.arc(hx,hy-2,9.5,Math.PI,6.2832);ctx.fillStyle=color;ctx.fill();
-  rr(hx+2,hy-6,13,4,2);ctx.fillStyle=color;ctx.fill();
+  ctx.beginPath();ctx.arc(hx,hy-1.5,10.2,Math.PI,6.2832);ctx.fillStyle=color;ctx.fill();
+  ctx.fillStyle='rgba(255,255,255,0.92)';ctx.fillRect(hx-1.8,hy-11.5,3.6,9);
+  rr(hx+2,hy-6,14,4.4,2);ctx.fillStyle=color;ctx.fill();
+  circ(hx-8,hy+2,3.4);ctx.fillStyle=color;ctx.fill();   // helmet ear guard
   // arms + broom
   ctx.strokeStyle=color;ctx.lineWidth=6.5;
   if(pose==='sweep'){
@@ -556,8 +748,8 @@ function drawPlayer(x,y,color,pose,ph){
     ctx.strokeStyle='#7a4a21';ctx.lineWidth=4.5;
     line(18+sw*0.4,2,34+sw,26);
     ctx.fillStyle='#e8b23a';rr(24+sw,24,24,8,3);ctx.fill();
-    ctx.strokeStyle='rgba(255,255,255,0.85)';ctx.lineWidth=2;
-    for(let i=0;i<5;i++)line(27+sw+i*5,32,25+sw+i*5,37);
+    ctx.strokeStyle='rgba(255,255,255,0.9)';ctx.lineWidth=1.8;
+    for(let i=0;i<9;i++)line(26+sw+i*2.7,32,23.5+sw+i*2.7,38);
   }else if(pose==='throw'){
     line(hx+4,-16,18,10);line(hx-2,-14,-14,2);
     ctx.strokeStyle='#7a4a21';ctx.lineWidth=4.5;line(-14,2,-26,24);
@@ -572,12 +764,12 @@ function drawPlayer(x,y,color,pose,ph){
 function drawPlayers(){
   const s=G.stones[G.stones.length-1];
   const sweepingNow=G.phase==='moving'&&s&&!s.dead&&
-    ((s.team==='red'&&G.sweeping)||(s.team==='yellow'&&G.aiSweep));
+    ((G.sweeping&&isHumanThrow(s.team))||(s.team==='yellow'&&G.aiSweep));
   if(sweepingNow){
     const sp=Math.hypot(s.vx,s.vy)||1,ux=s.vx/sp,uy=s.vy/sp;
     const col=s.team==='red'?RED:YEL;
     for(const side of [-1,1]){
-      const px=s.x+ux*52-uy*side*40, py=s.y+uy*52+ux*side*40;
+      const px=s.x+ux*46-uy*side*56, py=s.y+uy*46+ux*side*56;
       drawPlayer(px,py-16,col,'sweep',side*2.1);
     }
     // SWEEP! callout above the stone, kept inside the sheet
@@ -588,17 +780,66 @@ function drawPlayers(){
   }
   // thrower in the hack while aiming / just after delivery
   if(G.phase==='aim'||G.phase==='charge'||G.phase==='aiwait'||G.throwAnimT>0){
-    const team=G.phase==='aiwait'?'yellow':(s&&G.throwAnimT>0?s.team:'red');
+    const team=G.phase==='aiwait'?'yellow'
+      :(s&&G.throwAnimT>0?s.team:currentTeam());
     drawPlayer(HACK.x-46,HACK.y-8,team==='red'?RED:YEL,'throw',0);
   }
-  // skip calling the shot behind the house
-  if(G.phase==='aim'||G.phase==='charge'||G.phase==='moving')
-    drawPlayer(1152,268,RED,'stand',1.3);
+  // skip calling the shot behind the house (throwing team's skip)
+  if(G.phase==='aim'||G.phase==='charge'||G.phase==='moving'){
+    const skipTeam=G.phase==='moving'&&s?s.team:currentTeam();
+    drawPlayer(1152,268,skipTeam==='red'?RED:YEL,'stand',1.3);}
 }
 function drawParticles(){
   for(const p of G.particles){const a=Math.max(0,p.life/p.max);
     ctx.save();ctx.globalAlpha=a;ctx.fillStyle=p.color;
     circ(p.x,p.y,p.size);ctx.fill();ctx.restore();}
+  for(const sh of G.shocks){const u=sh.t/0.55;   // collision shockwave ring
+    circ(sh.x,sh.y,14+u*72);
+    ctx.strokeStyle='rgba(255,240,190,'+(0.75*(1-u))+')';
+    ctx.lineWidth=4.5*(1-u)+1;ctx.stroke();
+    circ(sh.x,sh.y,8+u*44);
+    ctx.strokeStyle='rgba(255,255,255,'+(0.5*(1-u))+')';
+    ctx.lineWidth=2.4;ctx.stroke();}
+}
+function drawReplay(){
+  if(!G.replay||!G.lastReplay)return;
+  const pos=replayPos(),pts=G.lastReplay.points;
+  ctx.save();ctx.lineCap='round';ctx.lineJoin='round';
+  ctx.strokeStyle='rgba(84,200,255,0.28)';ctx.lineWidth=SR*0.9;
+  ctx.beginPath();ctx.moveTo(pts[0].x,pts[0].y);
+  for(let i=1;i<=pos.upto;i++)ctx.lineTo(pts[i].x,pts[i].y);
+  ctx.lineTo(pos.x,pos.y);ctx.stroke();
+  ctx.setLineDash([4,8]);ctx.strokeStyle='rgba(13,77,128,0.75)';ctx.lineWidth=3;
+  ctx.beginPath();ctx.moveTo(pts[0].x,pts[0].y);
+  for(const q of pts)ctx.lineTo(q.x,q.y);
+  ctx.stroke();ctx.setLineDash([]);
+  ctx.globalAlpha=0.82;
+  drawStone({x:pos.x,y:pos.y,vx:0,vy:0,team:G.lastReplay.team,spin:1,
+             rot:G.replay.t*2.2},true);
+  ctx.globalAlpha=1;
+  glass(508,524,264,42,13,0.92);
+  txt('REPLAY — last stone',640,546,'900 18px '+HEAVY,'#8fd0f5');
+  ctx.restore();
+}
+function drawCinematic(){
+  // vignette: darken the frame edges, keep the sheet centre bright
+  const vg=ctx.createRadialGradient(640,360,330,640,360,830);
+  vg.addColorStop(0,'rgba(2,8,16,0)');vg.addColorStop(1,'rgba(2,8,16,0.52)');
+  ctx.fillStyle=vg;ctx.fillRect(0,0,W,H);
+  if(isDecisive()){                            // pulsing frame + banner
+    const pu=0.5+0.5*Math.sin(G.time*4.4);
+    ctx.strokeStyle='rgba(255,80,60,'+(0.35+0.45*pu)+')';ctx.lineWidth=5;
+    ctx.strokeRect(7,7,W-14,H-14);
+    ctx.strokeStyle='rgba(255,211,77,'+(0.25+0.4*pu)+')';ctx.lineWidth=2;
+    ctx.strokeRect(15,15,W-30,H-30);
+    const label=G.mode==='versus'?'MATCH POINT':'CHAMPIONSHIP POINT';
+    ctx.font='900 21px '+HEAVY;
+    const w=ctx.measureText(label).width+64;
+    glass(640-w/2,118,w,40,13,0.94);
+    txt(label,640,139,'900 21px '+HEAVY,GOLD);}
+  if(G.slowmo){                                // explicit slow-mo badge
+    glass(96,166,118,36,11,0.92);
+    txt('SLOW-MO',155,185,'900 17px '+HEAVY,'#8fd0f5');}
 }
 function drawConfetti(){
   for(const c of G.confetti){ctx.save();ctx.translate(c.x,c.y);
@@ -626,7 +867,7 @@ function drawAim(){
   circ(x,y,SR*0.92);ctx.strokeStyle=inHouse?'#1d9e57':'rgba(13,77,128,0.75)';
   ctx.lineWidth=3;ctx.setLineDash([7,6]);ctx.stroke();ctx.setLineDash([]);
   ctx.restore();
-  drawStone({x:HACK.x,y:HACK.y,vx:0,vy:0,team:'red',spin:G.spin,rot:0.4});
+  drawStone({x:HACK.x,y:HACK.y,vx:0,vy:0,team:currentTeam(),spin:G.spin,rot:0.4});
   // power gauge with draw-weight zone + curl selector
   const gx=104,gy=452,gw=262;
   glass(gx,gy,gw,108,16,0.86);
@@ -683,7 +924,9 @@ function drawScoreboard(){
   drawStoneIcon(92,83,17,'red');
   txt('BUTTON & BROOM',120,83,'900 23px '+HEAVY,'#ffffff','left');
   // team scores
-  for(const [team,x,w,label] of [['red',392,168,'YOU'],['yellow',572,222,'YELLOW · '+DIFFS[G.difficulty].label]]){
+  const redLabel=G.mode==='versus'?'PLAYER 1':'YOU';
+  const yelLabel=G.mode==='versus'?'PLAYER 2':'YELLOW · '+DIFFS[G.difficulty].label;
+  for(const [team,x,w,label] of [['red',392,168,redLabel],['yellow',572,222,yelLabel]]){
     rr(x,64,w,38,11);
     ctx.fillStyle=team==='red'?'rgba(226,59,59,0.22)':'rgba(245,185,13,0.20)';ctx.fill();
     ctx.strokeStyle=team==='red'?'rgba(255,120,105,0.6)':'rgba(255,211,77,0.6)';
@@ -699,7 +942,8 @@ function drawScoreboard(){
   rr(952,64,182,38,11);ctx.fillStyle='rgba(255,211,77,0.14)';ctx.fill();
   ctx.strokeStyle='rgba(255,211,77,0.55)';ctx.lineWidth=1.4;ctx.stroke();
   drawHammerIcon(976,80,0.85,GOLD);
-  txt('HAMMER · '+(G.hammer==='red'?'YOU':'YELLOW'),992,84,'800 15px '+BOLD,GOLD,'left');
+  txt('HAMMER · '+(G.mode==='versus'?(G.hammer==='red'?'P1':'P2')
+      :(G.hammer==='red'?'YOU':'YELLOW')),992,84,'800 15px '+BOLD,GOLD,'left');
   // pause / sound icons
   for(const [r,kind] of [[ICON_PAUSE,'pause'],[ICON_SOUND,'sound']]){
     rr(r.x,r.y,r.w,r.h,11);ctx.fillStyle='rgba(255,255,255,0.10)';ctx.fill();
@@ -721,44 +965,103 @@ function drawDeck(){
   // stones remaining pips
   const thrownR=G.phase==='menu'?0:G.stones.filter(s=>s.team==='red').length;
   const thrownY=G.phase==='menu'?0:G.stones.filter(s=>s.team==='yellow').length;
-  txt('YOU',84,629,'800 12px '+BOLD,'#ff9a8a','left');
-  txt('YEL',84,650,'800 12px '+BOLD,'#ffd34d','left');
+  txt(G.mode==='versus'?'P1':'YOU',84,629,'800 12px '+BOLD,'#ff9a8a','left');
+  txt(G.mode==='versus'?'P2':G.mode==='puzzle'?'PUZ':'YEL',84,650,
+      '800 12px '+BOLD,'#ffd34d','left');
   for(let i=0;i<STONES;i++){
-    circ(126+i*23,629,8);ctx.fillStyle=i<STONES-thrownR?RED:'rgba(255,255,255,0.14)';ctx.fill();
-    circ(126+i*23,650,8);ctx.fillStyle=i<STONES-thrownY?YEL:'rgba(255,255,255,0.14)';ctx.fill();}
-  txt('stones left',126+STONES*23+6,640,'600 13px '+REG,MUT,'left');
+    const leftR=G.mode==='puzzle'?G.puzzleLeft:STONES-thrownR;
+    circ(126+i*23,629,8);ctx.fillStyle=i<leftR?RED:'rgba(255,255,255,0.14)';ctx.fill();
+    const second=G.mode==='puzzle'?!!G.puzzleCleared[i]:i<STONES-thrownY;
+    circ(126+i*23,650,8);
+    ctx.fillStyle=second?(G.mode==='puzzle'?GOLD:YEL):'rgba(255,255,255,0.14)';
+    ctx.fill();}
+  const leftLabel=G.mode==='puzzle'?'left · cleared':'stones left';
+  txt(leftLabel,126+STONES*23+6,640,'600 13px '+REG,MUT,'left');
   // centre banner: whose turn / what to do
   let banner='';
-  if(G.phase==='menu')banner='Pick a difficulty and start the '+ROUNDS[Math.min(G.tourneyWins,2)].toLowerCase();
-  else if(G.phase==='aim')banner='Your throw — aim with the mouse, hold to charge';
-  else if(G.phase==='charge')banner='Release to throw!';
+  if(G.replay)banner='Replaying the last stone — T or Esc to exit';
+  else if(G.phase==='menu')banner=G.mode==='versus'
+    ?'2P Versus — pass the mouse to whoever is throwing'
+    :'Championship, Puzzles, Versus or Stats — pick your ice';
+  else if(G.phase==='puzzleMenu')banner='Six preset endgames — clear them all';
+  else if(G.phase==='puzzleOver')banner=G.puzzleResult==='win'
+    ?'Puzzle cleared — on to the next one':'So close — run it back';
+  else if(G.phase==='aim')banner=G.mode==='puzzle'
+    ?('Puzzle '+(G.puzzleIdx+1)+' — '+PUZZLES[G.puzzleIdx].goal)
+    :(teamName(currentTeam())+' to throw — aim, hold to charge');
+  else if(G.phase==='charge')banner=G.mode==='puzzle'
+    ?('Release to throw — '+PUZZLES[G.puzzleIdx].goal):'Release to throw!';
   else if(G.phase==='moving'){const s=G.stones[G.stones.length-1];
-    banner=s&&s.team==='yellow'?'Yellow stone running — watch the line…'
+    banner=s&&!isHumanThrow(s.team)?'Yellow stone running — watch the line…'
       :(G.sweeping?'Sweeping! Straighter and farther…':'Stone running — hold SPACE to sweep');}
   else if(G.phase==='aiwait')banner='Yellow is reading the ice…';
-  else if(G.phase==='endover')banner=G.lastEndText+' — hammer to '+(G.hammer==='red'?'you':'Yellow');
-  else if(G.phase==='final')banner=G.score.red>G.score.yellow?'Match won — the crowd goes wild!'
-    :G.score.red<G.score.yellow?'Match lost — run it back':'A tied match — honours even';
-  txt(banner,648,640,'800 18px '+BOLD,'#ffffff');
-  txt('SPACE sweep · Q/E curl · P pause · M sound',1206,640,'600 13px '+REG,MUT,'right');
+  else if(G.phase==='endover')banner=G.lastEndText+' — hammer to '+teamName(G.hammer);
+  else if(G.phase==='final')banner=G.score.red===G.score.yellow
+    ?'A tied match — honours even'
+    :(teamName(G.score.red>G.score.yellow?'red':'yellow')+' take the match — the crowd goes wild!');
+  // fit the banner between the stones label (left) and the key hints
+  // (right): long puzzle goals shrink a step instead of overlapping
+  const hint='SPACE sweep · Q/E curl · T replay · P pause';
+  ctx.font='600 13px '+REG;
+  const leftEnd=126+STONES*23+6+ctx.measureText(leftLabel).width;
+  const rightStart=1206-ctx.measureText(hint).width;
+  let bannerFs=17;
+  ctx.font='800 '+bannerFs+'px '+BOLD;
+  const bannerW=ctx.measureText(banner).width, avail=rightStart-leftEnd-36;
+  if(bannerW>avail)
+    bannerFs=Math.max(12.5,Math.floor(17*avail/bannerW*2)/2);
+  txt(banner,(leftEnd+rightStart)/2,640,'800 '+bannerFs+'px '+BOLD,'#ffffff');
+  txt(hint,1206,640,'600 13px '+REG,MUT,'right');
 }
 // ---- buttons (shared by drawing and clicking)
 function buttons(){
   const B=[];
+  if(G.showStats){
+    B.push({id:'statsReset',x:470,y:508,w:160,h:44,label:'RESET STATS'});
+    B.push({id:'statsClose',x:650,y:508,w:160,h:44,label:'CLOSE',primary:true});
+    return B;
+  }
+  if(G.paused){
+    B.push({id:'resume',x:540,y:366,w:200,h:48,label:'RESUME',primary:true});
+    B.push({id:'pauseStats',x:540,y:424,w:200,h:44,label:'STATS'});
+    if(G.lastReplay)B.push({id:'replay',x:540,y:476,w:200,h:44,label:'REPLAY LAST STONE'});
+    B.push({id:'pauseMenu',x:540,y:G.lastReplay?528:476,w:200,h:44,label:'MAIN MENU'});
+    return B;
+  }
   if(G.phase==='menu'){
+    ['championship','puzzle','versus','stats'].forEach((m,i)=>
+      B.push({id:'mode:'+m,x:163+i*243,y:244,w:225,h:110,label:m,
+              sel:G.mode===m}));
     ['rookie','pro','champion'].forEach((d,i)=>
-      B.push({id:'diff:'+d,x:452+i*134,y:472,w:124,h:40,label:DIFFS[d].label,
+      B.push({id:'diff:'+d,x:452+i*134,y:404,w:124,h:40,label:DIFFS[d].label,
               sub:DIFFS[d].blurb,sel:G.difficulty===d}));
-    B.push({id:'start',x:452,y:524,w:376,h:52,
-      label:G.tourneyWins>=3?'DEFEND THE TITLE':'START — '+ROUNDS[G.tourneyWins].toUpperCase(),
-      primary:true});
+    B.push({id:'start',x:452,y:456,w:376,h:52,primary:true,
+      label:G.mode==='versus'?'START — 2P VERSUS'
+        :(G.tourneyWins>=3?'DEFEND THE TITLE'
+          :'START — '+ROUNDS[G.tourneyWins].toUpperCase())});
+  }else if(G.phase==='puzzleMenu'){
+    PUZZLES.forEach((pz,i)=>
+      B.push({id:'puzzle:'+i,x:190+(i%3)*310,y:238+Math.floor(i/3)*152,
+              w:280,h:132,label:pz.name}));
+    B.push({id:'back',x:540,y:532,w:200,h:38,label:'← MAIN MENU'});
+  }else if(G.phase==='puzzleOver'){
+    if(G.puzzleResult==='win'&&G.puzzleIdx<PUZZLES.length-1)
+      B.push({id:'puzzleNext',x:150,y:420,w:338,h:50,label:'NEXT PUZZLE →',primary:true});
+    B.push({id:'puzzleRetry',x:150,y:G.puzzleResult==='win'&&G.puzzleIdx<PUZZLES.length-1?478:420,
+            w:164,h:46,label:'RETRY',primary:G.puzzleResult!=='win'});
+    B.push({id:'puzzleList',x:324,y:G.puzzleResult==='win'&&G.puzzleIdx<PUZZLES.length-1?478:420,
+            w:164,h:46,label:'ALL PUZZLES'});
   }else if(G.phase==='endover'){
     B.push({id:'next',x:150,y:468,w:338,h:52,label:'NEXT END →',primary:true});
   }else if(G.phase==='final'){
-    B.push({id:'rematch',x:452,y:522,w:182,h:52,label:'REMATCH',primary:true});
-    B.push({id:'menu',x:646,y:522,w:182,h:52,label:'MAIN MENU'});
+    B.push({id:'rematch',x:452,y:530,w:182,h:48,label:'REMATCH',primary:true});
+    B.push({id:'menu',x:646,y:530,w:182,h:48,label:'MAIN MENU'});
   }
-  if(G.paused)B.push({id:'resume',x:540,y:398,w:200,h:52,label:'RESUME',primary:true});
+  // ghost-replay toggle, available whenever a stone has been thrown
+  if(G.lastReplay&&(G.phase==='aim'||G.phase==='endover'
+      ||G.phase==='final'||G.phase==='puzzleOver'))
+    B.push({id:G.replay?'replayStop':'replay',x:1078,y:526,w:156,h:40,
+            label:G.replay?'STOP REPLAY':'REPLAY · T'});
   return B;
 }
 function drawButton(b){
@@ -776,44 +1079,161 @@ function drawButton(b){
     if(b.sub)txt(b.sub,b.x+b.w/2,b.y+30,'600 11px '+REG,b.sel?'#d6efff':MUT);}
 }
 // ---- overlays: menu, end scoring, final, pause, toast, callout
+function wrapText(text,x,y,maxW,lh,font,color){
+  ctx.font=font;const words=text.split(' ');let row='',yy=y;
+  for(const w of words){
+    if(ctx.measureText(row+' '+w).width>maxW&&row){
+      txt(row,x,yy,font,color);row=w;yy+=lh;}
+    else row=row?row+' '+w:w;}
+  if(row)txt(row,x,yy,font,color);
+  return yy;
+}
 function drawMenu(){
-  ctx.fillStyle='rgba(4,12,22,0.30)';ctx.fillRect(0,0,W,H);
+  // light veil + translucent cards (0.88) so the contested house and
+  // its stones show through the menu instead of hiding behind it
+  ctx.fillStyle='rgba(4,12,22,0.18)';ctx.fillRect(0,0,W,H);
   ctx.save();ctx.shadowColor='rgba(0,0,0,0.65)';ctx.shadowBlur=18;ctx.shadowOffsetY=5;
   const tg=ctx.createLinearGradient(340,0,940,0);
   tg.addColorStop(0,'#ffffff');tg.addColorStop(0.55,'#bfe6ff');tg.addColorStop(1,'#ffd34d');
-  txt('BUTTON & BROOM',640,196,'900 76px '+HEAVY,tg);ctx.restore();
-  txt('C U R L I N G   C H A M P I O N S H I P',640,242,'800 19px '+BOLD,'#8fd0f5');
-  // tournament ladder
-  for(let i=0;i<3;i++){const x=560+i*80;
-    drawTrophy(x,292,0.62,i<G.tourneyWins);
-    txt(ROUNDS[i].toUpperCase(),x,330,'800 11px '+BOLD,
-        i<G.tourneyWins?GOLD:(i===G.tourneyWins?'#ffffff':MUT));}
-  txt(G.tourneyWins>=3?'You hold the trophy — defend it!'
-      :'Win 3 matches to lift the trophy',640,356,'600 15px '+REG,INK);
-  // how-to card (left), difficulty + start card (centre)
-  glass(104,250,292,252,18,0.90);
-  txt('HOW TO PLAY',250,278,'900 19px '+HEAVY,'#ffffff');
-  const rows=[['Mouse','aim — dots preview the curl'],
-    ['Hold + release','charge power, throw'],
-    ['Q / E','curl left / right'],
-    ['Hold SPACE','sweep: farther + straighter'],
-    ['Goal','closest to the button scores'],
-    ['Watch out','hog-line stones are removed']];
-  rows.forEach((r,i)=>{const y=312+i*31;
-    txt(r[0],126,y,'800 14px '+BOLD,GOLD,'left');
-    txt(r[1],126,y+15,'600 13px '+REG,INK,'left');});
-  glass(430,424,420,164,18,0.90);
-  txt('DIFFICULTY',640,448,'800 14px '+BOLD,MUT);
-  for(const b of buttons())drawButton(b);
-  // achievements strip
+  txt('BUTTON & BROOM',640,182,'900 68px '+HEAVY,tg);ctx.restore();
+  txt('C U R L I N G   C H A M P I O N S H I P',640,224,'800 18px '+BOLD,'#8fd0f5');
+  // four mode cards: Championship / Puzzles / 2P Versus / Stats
+  const cleared=Object.keys(G.puzzleCleared).filter(k=>G.puzzleCleared[k]).length;
+  const cards=[
+    {id:'mode:championship',title:'CHAMPIONSHIP',
+     l1:'3-round tournament vs Yellow',
+     l2:G.tourneyWins>=3?'You hold the trophy — defend it!'
+       :'Next: '+ROUNDS[Math.min(G.tourneyWins,2)]+'  '+'★'.repeat(G.tourneyWins)+'☆'.repeat(3-G.tourneyWins)},
+    {id:'mode:puzzle',title:'PUZZLE CHALLENGES',
+     l1:'6 preset one-stone endgames',
+     l2:'Cleared '+cleared+' / '+PUZZLES.length+' · doubles · guards'},
+    {id:'mode:versus',title:'2P VERSUS',
+     l1:'Local two-player, same mouse',
+     l2:'4 ends · hammer rules'},
+    {id:'mode:stats',title:'STATS & REPLAY',
+     l1:G.stats.throws+' throws · '+G.stats.takeouts+' takeouts · '+G.stats.buttons+' buttons',
+     l2:'Press T to replay a stone'},
+  ];
+  for(const b of buttons()){
+    if(!b.id.startsWith('mode:'))continue;
+    const card=cards.find(c=>c.id===b.id), hov=G.hover===b.id;
+    glass(b.x,b.y,b.w,b.h,16,0.88);
+    if(b.sel||hov){rr(b.x,b.y,b.w,b.h,16);
+      ctx.strokeStyle=b.sel?GOLD:'rgba(143,208,245,0.8)';
+      ctx.lineWidth=b.sel?3:2;ctx.stroke();}
+    const cx=b.x+b.w/2;
+    if(b.id==='mode:championship')drawTrophy(cx,b.y+30,0.42,true);
+    else if(b.id==='mode:puzzle'){
+      for(const [r,c] of [[17,'#2f6fb2'],[11,'#ffffff'],[6,'#c93a3a']]){
+        circ(cx,b.y+28,r);ctx.fillStyle=c;ctx.fill();}
+      drawStoneIcon(cx+13,b.y+18,8,'red');}
+    else if(b.id==='mode:versus'){
+      drawStoneIcon(cx-24,b.y+28,16,'red');drawStoneIcon(cx+24,b.y+28,16,'yellow');
+      txt('VS',cx,b.y+29,'900 15px '+HEAVY,'#ffffff');}
+    else{for(let i=0;i<4;i++){const bh=12+i*7;
+        ctx.fillStyle=['#54c8ff','#37c978','#ffd34d','#ff7a6e'][i];
+        rr(cx-34+i*19,b.y+44-bh,13,bh,3);ctx.fill();}}
+    txt(card.title,cx,b.y+64,'900 16.5px '+HEAVY,'#ffffff');
+    txt(card.l1,cx,b.y+82,'600 12.5px '+REG,INK);
+    txt(card.l2,cx,b.y+99,'700 12px '+BOLD,
+        b.id==='mode:championship'?GOLD:'#8fd0f5');
+  }
+  // how-to card (left), difficulty + start (centre), achievements (right)
+  glass(104,374,292,152,18,0.88);
+  txt('HOW TO PLAY',250,398,'900 18px '+HEAVY,'#ffffff');
+  const rows=[['Mouse','aim + curl preview'],
+    ['Hold / release','charge & throw'],
+    ['Q / E · SPACE','curl · sweep'],
+    ['T · P · M','replay · pause · sound']];
+  rows.forEach((r,i)=>{const y=428+i*25;
+    txt(r[0],124,y,'800 13.5px '+BOLD,GOLD,'left');
+    txt(r[1],376,y,'600 13px '+REG,INK,'right');});
+  glass(430,374,420,152,18,0.88);
+  txt(G.mode==='versus'?'PLAYER 1 IS RED · PLAYER 2 IS YELLOW':'DIFFICULTY',
+      640,392,'800 13px '+BOLD,MUT);
+  for(const b of buttons())
+    if(b.id.startsWith('diff:')||b.id==='start')drawButton(b);
+  glass(884,374,292,152,18,0.88);
   const got=ACHIEVEMENTS.filter(a=>G.achievements[a.id]).length;
-  txt('Achievements  '+got+' / '+ACHIEVEMENTS.length,250,530,'800 14px '+BOLD,MUT);
-  ACHIEVEMENTS.forEach((a,i)=>{const x=150+i*40;
-    circ(x,556,13);ctx.fillStyle=G.achievements[a.id]?'rgba(255,211,77,0.25)'
+  txt('ACHIEVEMENTS  '+got+' / '+ACHIEVEMENTS.length,1030,398,'900 17px '+HEAVY,'#ffffff');
+  const short=['Takeout','Button','Big End','Shutout','Sweep','Champ','Puzzle','Versus'];
+  ACHIEVEMENTS.forEach((a,i)=>{
+    const x=936+(i%4)*64, y=436+Math.floor(i/4)*52;
+    circ(x,y,15);ctx.fillStyle=G.achievements[a.id]?'rgba(255,211,77,0.28)'
       :'rgba(255,255,255,0.07)';ctx.fill();
     ctx.strokeStyle=G.achievements[a.id]?GOLD:'rgba(159,195,220,0.4)';
     ctx.lineWidth=1.4;ctx.stroke();
-    txt('★',x,557,'800 15px '+BOLD,G.achievements[a.id]?GOLD:'rgba(159,195,220,0.55)');});
+    txt('★',x,y+1,'800 16px '+BOLD,G.achievements[a.id]?GOLD:'rgba(159,195,220,0.55)');
+    txt(short[i],x,y+26,'700 10.5px '+BOLD,
+        G.achievements[a.id]?GOLD:MUT);});
+}
+function drawPuzzleMenu(){
+  ctx.fillStyle='rgba(4,12,22,0.42)';ctx.fillRect(0,0,W,H);
+  ctx.save();ctx.shadowColor='rgba(0,0,0,0.6)';ctx.shadowBlur=14;
+  txt('PUZZLE CHALLENGES',640,176,'900 46px '+HEAVY,'#ffffff');ctx.restore();
+  txt('Every puzzle: End 4, tied 5–5, hammer yours. One perfect stone can win it.',
+      640,210,'700 16px '+BOLD,'#bfe6ff');
+  PUZZLES.forEach((pz,i)=>{
+    const b=buttons().find(x=>x.id==='puzzle:'+i);
+    const done=!!G.puzzleCleared[i], hov=G.hover===b.id;
+    glass(b.x,b.y,b.w,b.h,16,0.94);
+    if(done||hov){rr(b.x,b.y,b.w,b.h,16);
+      ctx.strokeStyle=done?GOLD:'rgba(143,208,245,0.85)';
+      ctx.lineWidth=done?3:2;ctx.stroke();}
+    txt(String(i+1),b.x+34,b.y+36,'900 40px '+HEAVY,done?GOLD:'#54c8ff');
+    txt(pz.name.toUpperCase(),b.x+62,b.y+28,'900 17px '+HEAVY,'#ffffff','left');
+    wrapText(pz.goal,b.x+b.w/2,b.y+62,b.w-36,19,'600 14px '+REG,INK);
+    for(let k=0;k<pz.stones;k++)drawStoneIcon(b.x+34+k*30,b.y+b.h-24,11,'red');
+    txt(pz.stones+(pz.stones>1?' stones':' stone'),b.x+34+pz.stones*30,b.y+b.h-23,
+        '700 13px '+BOLD,MUT,'left');
+    txt(done?'★ CLEARED':'PLAY →',b.x+b.w-20,b.y+b.h-23,'900 15px '+HEAVY,
+        done?GOLD:'#37c978','right');
+  });
+  for(const b of buttons())if(b.id==='back')drawButton(b);
+}
+function drawPuzzleOver(){
+  const pz=PUZZLES[G.puzzleIdx], win=G.puzzleResult==='win';
+  glass(104,196,430,340,20,0.97);
+  txt('PUZZLE '+(G.puzzleIdx+1)+' / '+PUZZLES.length+' — '+pz.name.toUpperCase(),
+      319,236,'800 15px '+BOLD,MUT);
+  const pop=1+0.25*Math.max(0,1-G.scoreAnimT*1.6);
+  ctx.save();ctx.translate(319,292);ctx.scale(pop,pop);
+  txt(win?'CLEARED!':'NOT QUITE',0,0,'900 52px '+HEAVY,win?GOLD:'#ff7a6e');
+  ctx.restore();
+  wrapText(pz.goal,319,338,380,21,'600 16px '+REG,INK);
+  PUZZLES.forEach((q,i)=>{circ(259+i*24,382,8);
+    ctx.fillStyle=G.puzzleCleared[i]?GOLD:'rgba(255,255,255,0.18)';ctx.fill();
+    if(i===G.puzzleIdx){circ(259+i*24,382,12);
+      ctx.strokeStyle='#ffffff';ctx.lineWidth=2;ctx.stroke();}});
+  for(const b of buttons())
+    if(b.id.startsWith('puzzle'))drawButton(b);
+}
+function drawStats(){
+  ctx.fillStyle='rgba(4,12,22,0.62)';ctx.fillRect(0,0,W,H);
+  glass(320,132,640,446,22,0.97);
+  txt('CAREER STATS',640,176,'900 38px '+HEAVY,'#ffffff');
+  txt('Every throw you have ever made on this ice',640,206,'600 15px '+REG,MUT);
+  const st=G.stats;
+  const housePct=st.throws?Math.round(100*st.house/st.throws):0;
+  const cells=[
+    [String(st.throws),'THROWS'],[housePct+'%','IN THE HOUSE'],
+    [String(st.takeouts),'TAKEOUTS'],[String(st.buttons),'ON THE BUTTON'],
+    [Math.round(st.sweep)+'s','SWEEPING'],
+    [String(st.wins+st.versusWins),'MATCHES WON']];
+  cells.forEach((c,i)=>{
+    const x=356+(i%3)*196, y=232+Math.floor(i/3)*118;
+    rr(x,y,176,102,16);ctx.fillStyle='rgba(84,200,255,0.10)';ctx.fill();
+    ctx.strokeStyle='rgba(140,205,245,0.35)';ctx.lineWidth=1.4;ctx.stroke();
+    txt(c[0],x+88,y+40,'900 42px '+HEAVY,i%2?GOLD:'#ffffff');
+    txt(c[1],x+88,y+76,'800 13px '+BOLD,MUT);});
+  const cleared=Object.keys(G.puzzleCleared).filter(k=>G.puzzleCleared[k]).length;
+  const got=ACHIEVEMENTS.filter(a=>G.achievements[a.id]).length;
+  txt('Puzzles cleared '+cleared+' / '+PUZZLES.length
+    +'   ·   Achievements '+got+' / '+ACHIEVEMENTS.length
+    +'   ·   Tournament '+'★'.repeat(G.tourneyWins)+'☆'.repeat(3-G.tourneyWins)
+    +'   ·   Versus wins '+st.versusWins,
+    640,482,'800 15px '+BOLD,'#bfe6ff');
+  for(const b of buttons())drawButton(b);
 }
 function scoreTable(cx,y){
   const rows=[['',...G.endScores.map((e,i)=>String(i+1)),'TOTAL'],
@@ -843,28 +1263,49 @@ function drawEndOver(){
   txt(big,0,0,'900 64px '+HEAVY,
       G.lastEndWinner==='red'?'#ff7a6e':G.lastEndWinner==='yellow'?'#ffd34d':'#ffffff');
   ctx.restore();
-  txt(G.lastEndWinner?(teamName(G.lastEndWinner)+(G.lastEndWinner==='red'?' score ':' scores ')
+  txt(G.lastEndWinner?(teamName(G.lastEndWinner)
+        +((G.mode==='championship'&&G.lastEndWinner==='red')?' score ':' scores ')
         +G.lastEndPts+' — closest stones count'):'No stones in the house — hammer stays',
       319,340,'600 16px '+REG,INK);
   scoreTable(319,354);
-  for(const b of buttons())drawButton(b);
+  for(const b of buttons())if(b.id==='next')drawButton(b);
 }
 function drawFinal(){
   ctx.fillStyle='rgba(4,12,22,0.45)';ctx.fillRect(0,0,W,H);
   glass(380,118,520,472,24,0.97);
   const won=G.score.red>G.score.yellow, tied=G.score.red===G.score.yellow;
+  const versus=G.mode==='versus';
   const bob=Math.sin(G.time*2.4)*5;
-  ctx.save();ctx.shadowColor=won?'rgba(255,200,60,0.75)':'rgba(0,0,0,0.4)';
-  ctx.shadowBlur=34;drawTrophy(640,196+bob,1.25,won);ctx.restore();
-  txt(won?'CHAMPIONS!':tied?'HONOURS EVEN':'YELLOW TAKES IT',640,286,
-      '900 44px '+HEAVY,won?GOLD:'#ffffff');
-  txt(won?(G.tourneyWins>=3?'Tournament won — the trophy is yours!'
-        :ROUNDS[G.tourneyWins-1]+' won — '+(3-G.tourneyWins)+' to go')
+  const lit=versus?!tied:won;
+  ctx.save();ctx.shadowColor=lit?'rgba(255,200,60,0.75)':'rgba(0,0,0,0.4)';
+  ctx.shadowBlur=34;drawTrophy(640,196+bob,1.25,lit);ctx.restore();
+  txt(tied?'HONOURS EVEN':versus?(won?'PLAYER 1 WINS!':'PLAYER 2 WINS!')
+      :won?'CHAMPIONS!':'YELLOW TAKES IT',640,286,
+      '900 44px '+HEAVY,lit?GOLD:'#ffffff');
+  txt(versus?'2P Versus — full '+ENDS+' ends, hammer rules and all'
+      :won?(G.tourneyWins>=3?'Tournament won — the trophy is yours!'
+        :ROUNDS[Math.max(0,G.tourneyWins-1)]+' won — '+(3-G.tourneyWins)+' to go')
       :'Final score after '+ENDS+' ends',640,324,'600 17px '+REG,INK);
-  txt(G.score.red+'  —  '+G.score.yellow,640,366,'900 46px '+HEAVY,'#ffffff');
-  scoreTable(640,398);
-  txt('TOURNAMENT  '+'★'.repeat(G.tourneyWins)+'☆'.repeat(3-G.tourneyWins),640,502,'800 15px '+BOLD,GOLD);
-  for(const b of buttons())drawButton(b);
+  txt(G.score.red+'  —  '+G.score.yellow,640,360,'900 46px '+HEAVY,'#ffffff');
+  scoreTable(640,386);
+  txt(versus?'REMATCH FOR BRAGGING RIGHTS'
+      :'TOURNAMENT  '+'★'.repeat(G.tourneyWins)+'☆'.repeat(3-G.tourneyWins),
+      640,500,'800 15px '+BOLD,GOLD);
+  const st=G.stats, hp=st.throws?Math.round(100*st.house/st.throws):0;
+  txt('Career: '+st.takeouts+' takeouts · '+st.buttons+' buttons · '
+    +hp+'% in the house · '+Math.round(st.sweep)+'s swept',
+    640,516,'700 13.5px '+BOLD,'#bfe6ff');
+  for(const b of buttons())if(!b.id.startsWith('replay'))drawButton(b);
+}
+function drawPuzzleBanner(){
+  if(G.mode!=='puzzle'||G.phase==='puzzleOver'||G.phase==='puzzleMenu')return;
+  const pz=PUZZLES[G.puzzleIdx];
+  glass(282,118,716,44,13,0.94);
+  txt('PUZZLE '+(G.puzzleIdx+1)+'/'+PUZZLES.length+' · '+pz.name.toUpperCase()
+    +' — '+pz.goal,640,141,'800 15.5px '+BOLD,'#ffffff');
+  glass(574,166,132,22,11,0.85);
+  PUZZLES.forEach((q,i)=>{circ(592+i*20,177,6);
+    ctx.fillStyle=G.puzzleCleared[i]?GOLD:'rgba(255,255,255,0.35)';ctx.fill();});
 }
 function drawToastAndCallout(){
   if(G.msgT>0&&G.phase!=='menu'&&G.phase!=='endover'&&G.phase!=='final'){
@@ -897,19 +1338,27 @@ function draw(){
       &&G.counting.includes(s)&&G.scoreAnimT>0.25+G.counting.indexOf(s)*0.35);
   drawPlayers();
   drawAim();
+  drawReplay();
   drawParticles();
+  drawCinematic();
   drawScoreboard();
   drawDeck();
   if(G.phase==='menu')drawMenu();
+  else if(G.phase==='puzzleMenu')drawPuzzleMenu();
+  else if(G.phase==='puzzleOver')drawPuzzleOver();
   else if(G.phase==='endover')drawEndOver();
   else if(G.phase==='final')drawFinal();
+  for(const b of buttons())
+    if(b.id==='replay'||b.id==='replayStop')drawButton(b);
   drawConfetti();
+  drawPuzzleBanner();
   drawToastAndCallout();
-  if(G.paused){ctx.fillStyle='rgba(4,12,22,0.6)';ctx.fillRect(0,0,W,H);
-    glass(470,300,340,176,20,0.94);
-    txt('PAUSED',640,352,'900 40px '+HEAVY,'#ffffff');
-    txt('Take a breath. The ice waits.',640,386,'600 15px '+REG,MUT);
-    for(const b of buttons())if(b.id==='resume')drawButton(b);}
+  if(G.paused&&!G.showStats){ctx.fillStyle='rgba(4,12,22,0.6)';ctx.fillRect(0,0,W,H);
+    glass(470,262,340,340,20,0.95);
+    txt('PAUSED',640,310,'900 40px '+HEAVY,'#ffffff');
+    txt('Take a breath. The ice waits.',640,342,'600 15px '+REG,MUT);
+    for(const b of buttons())drawButton(b);}
+  if(G.showStats)drawStats();
 }
 
 // =====================================================================
@@ -922,25 +1371,28 @@ function frame(now){
   if(G.paused){draw();requestAnimationFrame(frame);return;}
   // slow-motion on the last stone of the end, once it reaches the house end
   const s=G.stones[G.stones.length-1];
-  G.slowmo=G.phase==='moving'&&G.thrown>=STONES*2&&s&&!s.dead&&s.x>560
-           &&Math.hypot(s.vx,s.vy)>55;
+  G.slowmo=G.phase==='moving'&&s&&!s.dead&&s.x>560
+           &&Math.hypot(s.vx,s.vy)>55
+           &&(G.thrown>=STONES*2||(G.mode==='puzzle'&&G.puzzleLeft<=1));
   if(G.slowmo&&!G.slowmoShown){G.slowmoShown=true;
-    callout('SLOW-MO','last stone of the end');}
-  const dt=rawDt*(G.slowmo?0.42:1);
-  G.time+=dt; updateFx(dt);
+    callout('SLOW-MO',isDecisive()?'championship point — last stone'
+      :'last stone of the end');}
+  const dt=rawDt*(G.slowmo?0.34:1);
+  G.time+=rawDt; updateFx(dt); updateReplay(rawDt);
   if(G.phase==='charge'){
     G.power+=G.chargeDir*dt*92;
     if(G.power>=100){G.power=100;G.chargeDir=-1;}
     if(G.power<=0){G.power=0;G.chargeDir=1;}
   }
-  if(G.phase==='aiwait'){G.aiT-=dt;if(G.aiT<=0)aiThrow();}
+  if(G.phase==='aiwait'&&!G.replay){G.aiT-=dt;if(G.aiT<=0)aiThrow();}
   if(G.phase==='moving'&&s&&!s.dead){
-    // Yellow sweeps its own stone when it looks light
-    G.aiSweep=s.team==='yellow'&&s.x<HOG+60&&Math.hypot(s.vx,s.vy)<265;
-    if(s.team==='red'&&G.sweeping){
-      G.sweepTime+=dt;
+    // AI Yellow sweeps its own stone when it looks light
+    G.aiSweep=G.mode==='championship'&&s.team==='yellow'
+      &&s.x<HOG+60&&Math.hypot(s.vx,s.vy)<265;
+    if(G.sweeping&&isHumanThrow(s.team)){
+      G.sweepTime+=dt; G.stats.sweep+=dt;
       const sp=Math.hypot(s.vx,s.vy)||1;
-      spray(s.x+s.vx/sp*58,s.y+s.vy/sp*58,-s.vx/sp,-s.vy/sp,2);
+      spray(s.x+s.vx/sp*58,s.y+s.vy/sp*58,-s.vx/sp,-s.vy/sp,5);
     }
     for(let k=0;k<3;k++)physics(dt/3);
     const anyFast=G.stones.some(o=>!o.dead&&Math.hypot(o.vx,o.vy)>4);
@@ -969,33 +1421,64 @@ cv.addEventListener('mousedown',e=>{
   for(const b of buttons())if(inRect(p,b)){
     if(b.id.startsWith('diff:')){G.difficulty=b.id.slice(5);saveProgress();
       beep(700,0.08,'sine',0.06);}
-    else if(b.id==='start'||b.id==='rematch')startMatch();
+    else if(b.id==='mode:championship'||b.id==='mode:versus'){
+      G.mode=b.id.slice(5);beep(700,0.08,'sine',0.06);}
+    else if(b.id==='mode:puzzle'){G.phase='puzzleMenu';beep(700,0.08,'sine',0.06);}
+    else if(b.id==='mode:stats'||b.id==='pauseStats')G.showStats=true;
+    else if(b.id==='statsClose')G.showStats=false;
+    else if(b.id==='statsReset'){
+      G.stats={throws:0,house:0,takeouts:0,buttons:0,sweep:0,wins:0,versusWins:0};
+      saveProgress();}
+    else if(b.id.startsWith('puzzle:'))startPuzzle(+b.id.slice(7));
+    else if(b.id==='back')setupMenu();
+    else if(b.id==='puzzleNext')startPuzzle(G.puzzleIdx+1);
+    else if(b.id==='puzzleRetry')startPuzzle(G.puzzleIdx);
+    else if(b.id==='puzzleList'){setupMenu();G.phase='puzzleMenu';}
+    else if(b.id==='replay'){G.paused=false;startReplay();}
+    else if(b.id==='replayStop')G.replay=null;
+    else if(b.id==='start')G.mode==='versus'?startVersus():startMatch();
+    else if(b.id==='rematch')restartCurrent();
     else if(b.id==='next'){G.end++;newEnd();}
-    else if(b.id==='menu'){setupMenu();}
+    else if(b.id==='menu'||b.id==='pauseMenu'){G.paused=false;setupMenu();}
     else if(b.id==='resume')G.paused=false;
     return;}
-  if(G.paused)return;
+  if(G.paused||G.showStats||G.replay)return;
   if(G.phase==='aim'){G.phase='charge';G.power=0;G.chargeDir=1;}
   else if(G.phase==='endover'){G.end++;newEnd();}
-  else if(G.phase==='final')startMatch();
+  else if(G.phase==='final')restartCurrent();
 });
 window.addEventListener('mouseup',()=>{
-  if(G.phase==='charge'&&!G.paused)
-    throwStone('red',G.aim,Math.max(18,G.power),G.spin);
+  if(G.phase==='charge'&&!G.paused&&!G.showStats)
+    throwStone(currentTeam(),G.aim,Math.max(18,G.power),G.spin);
 });
 window.addEventListener('keydown',e=>{
   if(e.code==='Space'){e.preventDefault();
     if(G.phase==='moving')G.sweeping=true;
-    else if(G.phase==='menu')startMatch();
-    else if(G.phase==='endover'){G.end++;newEnd();}}
-  if(e.code==='Enter'&&G.phase==='menu')startMatch();
+    else if(G.phase==='menu')G.mode==='versus'?startVersus():startMatch();
+    else if(G.phase==='endover'){G.end++;newEnd();}
+    else if(G.phase==='puzzleOver')
+      G.puzzleResult==='win'&&G.puzzleIdx<PUZZLES.length-1
+        ?startPuzzle(G.puzzleIdx+1):startPuzzle(G.puzzleIdx);}
+  if(e.code==='Enter'&&G.phase==='menu')
+    G.mode==='versus'?startVersus():startMatch();
   if(e.code==='KeyQ')G.spin=-1;
   if(e.code==='KeyE')G.spin=1;
   if(e.code==='KeyM')G.sound=!G.sound;
-  if((e.code==='KeyP'||e.code==='Escape')&&G.phase!=='menu')G.paused=!G.paused;
-  if(e.code==='KeyR'&&G.phase!=='menu')startMatch();
+  if(e.code==='KeyT'){if(G.replay)G.replay=null;else startReplay();}
+  if(e.code==='Escape'){
+    if(G.replay)G.replay=null;
+    else if(G.showStats)G.showStats=false;
+    else if(G.phase==='puzzleMenu')setupMenu();
+    else if(G.phase!=='menu')G.paused=!G.paused;}
+  if(e.code==='KeyP'&&G.phase!=='menu'&&G.phase!=='puzzleMenu')
+    G.paused=!G.paused;
+  if(e.code==='KeyR'&&G.phase!=='menu'&&G.phase!=='puzzleMenu')
+    restartCurrent();
   if(G.phase==='menu'&&['Digit1','Digit2','Digit3'].includes(e.code))
     G.difficulty=['rookie','pro','champion'][+e.code.slice(-1)-1];
+  if(G.phase==='puzzleMenu'&&e.code.startsWith('Digit')){
+    const n=+e.code.slice(-1);
+    if(n>=1&&n<=PUZZLES.length)startPuzzle(n-1);}
 });
 window.addEventListener('keyup',e=>{if(e.code==='Space')G.sweeping=false;});
 
@@ -1003,57 +1486,77 @@ window.addEventListener('keyup',e=>{if(e.code==='Space')G.sweeping=false;});
 //  STAGED SCENES (?demo=1..4 — screenshots and visual testing)
 // =====================================================================
 function setupMenu(){
+  G.mode='championship';G.showStats=false;G.replay=null;
   newMatch();
   const put=(team,x,y)=>G.stones.push({x,y,vx:0,vy:0,team,spin:1,rot:x*0.01,
                                       thrown:true,dead:false});
-  put('red',972,330);put('yellow',1036,392);put('red',1064,316);
-  put('yellow',940,426);put('red',1102,402);put('yellow',856,296);
+  // contested house behind the menu cards: red sits on the button in
+  // the gap between the card rows, a yellow guard peeks through the
+  // gap beside Achievements, the rest show through the translucent cards
+  put('red',990,364);put('yellow',1036,392);put('red',1064,316);
+  put('yellow',940,426);put('red',1102,402);put('yellow',867,450);
+  put('red',918,352);put('yellow',1092,550);
+  put('yellow',612,548);put('red',852,540);put('red',196,196);
+  G.trail=[];
+  for(let i=0;i<46;i++){const u=i/45;
+    G.trail.push({x:230+u*700,y:556-Math.sin(u*2.6)*26,
+                  sweep:u>0.45,a:0.55});}
   G.phase='menu';G.msgT=0;G.confetti=[];
 }
 function stage(n){
   dseed=424242;                       // reproducible decoration per scene
   G.particles=[];G.confetti=[];G.toast=null;G.toastQueue=[];
   G.callout=null;G.paused=false;G.sweeping=false;G.aiSweep=false;
-  newMatch();
-  const put=(team,x,y)=>{const s={x,y,vx:0,vy:0,team,spin:1,rot:x*0.013+y*0.007,
-    thrown:true,dead:false};G.stones.push(s);return s;};
-  if(n===1){ // menu over a live sheet: house battle, scoreboard, ladder
+  G.showStats=false;G.replay=null;G.shocks=[];
+  G.stats={throws:128,house:74,takeouts:19,buttons:6,sweep:42,wins:2,versusWins:1};
+  const put=(team,x,y,dead)=>{const s={x,y,vx:0,vy:0,team,spin:1,
+    rot:x*0.013+y*0.007,thrown:true,dead:!!dead};G.stones.push(s);return s;};
+  if(n===1){ // menu hero: mode cards over a live, contested house
     setupMenu();
+    G.score={red:3,yellow:2};G.end=3;G.hammer='red';
+    G.endScores=[{red:2,yellow:0},{red:1,yellow:2}];
     G.tourneyWins=1;G.difficulty='pro';
-    G.achievements={takeout:true,button:true};
-  }else if(n===2){ // sweeping sprint into a contested house
-    G.score={red:2,yellow:1};G.end=2;G.hammer='yellow';
-    G.endScores=[{red:2,yellow:0}];
+    G.achievements={takeout:true,button:true,puzzle:true};
+    G.puzzleCleared={0:true,1:true,2:true};
+  }else if(n===2){ // championship point: last stone, sweeping, slow-mo
+    newMatch();
+    G.score={red:5,yellow:5};G.end=4;G.hammer='red';
+    G.endScores=[{red:2,yellow:0},{red:0,yellow:3},{red:3,yellow:2}];
     put('red',972,330);put('yellow',1036,392);put('red',1064,316);
-    put('yellow',940,426);put('red',1102,402);put('yellow',856,296);
-    G.thrown=7;G.phase='moving';G.sweeping=true;
-    G.stones.push({x:658,y:340,vx:312,vy:-12,team:'red',spin:1,rot:1.2,
+    put('yellow',940,426);put('red',1102,402);put('yellow',900,300);
+    put('red',776,252);put('red',300,520,true);
+    put('yellow',836,486);put('yellow',320,510,true);
+    put('yellow',340,470,true);
+    G.thrown=12;G.phase='moving';G.sweeping=true;G.slowmo=true;
+    G.stones.push({x:668,y:338,vx:305,vy:-14,team:'red',spin:1,rot:1.2,
                    thrown:true,dead:false});
-    for(let i=0;i<52;i++)G.trail.push({x:658-i*7.4,y:340+i*0.62,
-                                       sweep:i<34,a:0.82-i*0.011});
-    for(let i=0;i<46;i++)spray(716+(drnd()-0.5)*46,306+(drnd()-0.5)*96,
-                               -0.8,(drnd()-0.5)*1.4,1);
-    G.toast={title:'Achievement unlocked — First Takeout',
-             desc:'Knock a Yellow stone out of the house',t:0.7};
+    for(let i=0;i<56;i++)G.trail.push({x:668-i*7.4,y:338+i*0.62,
+                                       sweep:i<40,a:0.85-i*0.011});
+    for(let i=0;i<80;i++)spray(742+(drnd()-0.5)*44,338+(drnd()-0.5)*150,
+                               -0.8,(drnd()-0.5)*1.5,1);
+    G.shocks.push({x:900,y:300,t:0.18});
     G.msgT=0;
-  }else if(n===3){ // end scored: pulse rings, counting stones, +2 pop
-    G.score={red:4,yellow:2};G.end=3;G.hammer='yellow';
-    G.endScores=[{red:2,yellow:0},{red:0,yellow:2},{red:2,yellow:0}];
-    const a=put('red',1000,342),b=put('red',1048,388);
-    put('yellow',1082,318);put('yellow',954,408);put('red',876,298);
-    G.counting=[a,b];G.thrown=12;G.lastEndWinner='red';G.lastEndPts=2;
-    G.lastEndText='End 3: You score 2';G.phase='endover';
-    G.scoreAnimT=1.15;G.msgT=0;
-  }else if(n===4){ // final: trophy, confetti, score table, ladder complete
-    G.score={red:6,yellow:3};G.end=4;G.hammer='yellow';
-    G.endScores=[{red:2,yellow:0},{red:0,yellow:2},
-                 {red:2,yellow:0},{red:2,yellow:1}];
+  }else if(n===3){ // puzzle in progress: curling around the guard
+    startPuzzle(4);
+    G.puzzleCleared={0:true,1:true,2:true,3:true};
+    G.aim=0.125;G.spin=-1;G.phase='charge';G.power=47;
+    G.msgT=0;
+  }else if(n===4){ // champions: trophy, confetti, table, career highlights
+    newMatch();
+    G.score={red:6,yellow:2};G.end=4;G.hammer='yellow';
+    G.endScores=[{red:3,yellow:0},{red:0,yellow:2},
+                 {red:1,yellow:0},{red:2,yellow:0}];
     const a=put('red',1006,350),b=put('red',968,400);
-    put('yellow',1054,398);put('yellow',1096,322);
+    put('yellow',1054,398);put('yellow',1096,322);put('red',900,300);
+    put('red',300,200,true);put('red',300,520,true);put('red',330,470,true);
+    put('yellow',320,210,true);put('yellow',320,510,true);
+    put('yellow',350,250,true);put('yellow',350,450,true);
     G.counting=[a,b];G.thrown=12;G.phase='final';G.msgT=0;
     G.tourneyWins=3;G.scoreAnimT=1.4;
-    G.achievements={takeout:true,button:true,bigend:true,champ:true};
-    launchConfetti(200);
+    G.achievements={takeout:true,button:true,bigend:true,champ:true,
+                    puzzle:true,versus:true};
+    G.puzzleCleared={0:true,1:true,2:true,3:true,4:true,5:true};
+    launchConfetti(150);
     for(const c of G.confetti)c.y=drnd()*H;
   }
   draw();
@@ -1065,7 +1568,9 @@ setupMenu();
 const demo=new URLSearchParams(location.search).get('demo');
 if(demo){stage(parseInt(demo,10));G.demoFreeze=true;}
 window.__game={G,throwStone,aiThrow,scoreEnd,newMatch,newEnd,startMatch,
-               stage,physics,settleThrow,unlock,draw,DIFFS,ACHIEVEMENTS};
+               startVersus,startPuzzle,puzzleSolved,startReplay,updateReplay,
+               buttons,stage,physics,settleThrow,unlock,draw,saveProgress,
+               loadProgress,DIFFS,ACHIEVEMENTS,PUZZLES};
 requestAnimationFrame(frame);
 </script>
 </body>
